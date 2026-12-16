@@ -12,6 +12,9 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
+from sn_release import (SN_HOSTS, change_kind, chosen_cards, compact_tracked,
+                        discover_articles, parse_sn, plan_reads, refresh_track, remember)
+
 # =========================
 # ColdTreasure V2.0 Settings
 # =========================
@@ -991,6 +994,108 @@ def log_env(name: str, value: str) -> None:
 # Main run
 # =========================
 
+def is_sn_source(url: str) -> bool:
+    return urlparse(url).hostname in SN_HOSTS
+
+
+def build_sn_item(card, now):
+    name = normalize_title(card.name)
+    brand = detect_main_brand(name)
+    if not card.sku and brand == "Unknown":
+        return None
+    brands = detect_brands(name)
+    collab = [b for b in brands if b != brand and not
+              (brand in ("Nike", "Jordan") and b in ("Nike", "Jordan"))] if is_collaboration(name, brands, brand) else []
+    days = (datetime.fromisoformat(card.release_date).date() - now.date()).days if card.release_date else None
+    score, priority = calc_priority_score(brand, collab, days)
+    return ShoeItem("SneakerNews | Detail", "news", card.url, name,
+                    card.sku or "Unknown", card.release_date or "Unknown", card.price or "Unknown",
+                    brand, collab, priority, score, BRAND_WEIGHT.get(brand, 35), days, now.isoformat())
+
+
+def collect_sn(state, now):
+    tracked = compact_tracked(state.get("sn_tracked", {}), now)
+    discovery = []
+    for source in (*NEWS_SOURCES, *CALENDAR_SITES):
+        if is_sn_source(source["url"]):
+            try:
+                links = discover_articles(http_get(source["url"]), source["url"])
+                discovery.extend(links[:MAX_ARTICLES_PER_SOURCE])
+            except Exception as exc:
+                print(f"[WARN] SN discovery failed: {source['url']} | {exc}")
+    cards = []
+    recent = list(dict.fromkeys(discovery))
+    for url in plan_reads(recent, tracked, now, MAX_ARTICLES_PER_SOURCE):
+        try:
+            release_cards = parse_sn(http_get(url), url)
+            if release_cards is None:
+                raise ValueError("unrecognized SN article layout")
+            refresh_track(tracked, url, release_cards, now)
+            cards.extend(release_cards)
+        except Exception as exc:
+            print(f"[WARN] SN article unavailable: {url} | {exc}")
+            if url in tracked:
+                # Back off transient failures without dropping the old snapshot.
+                tracked[url]["next"] = (now + timedelta(hours=2)).isoformat()
+    state["sn_tracked"] = compact_tracked(tracked, now)
+    chosen, conflicts = chosen_cards(cards)
+    for key in conflicts:
+        print(f"[WARN] SN conflicting date/price, not posted: {key}")
+    return chosen
+
+
+def format_sn_message(item, card, previous):
+    msg = format_push_message(item)
+    if not card.sku:
+        msg += "\nStatus: Needs review (no verified release card)"
+    if previous:
+        for field, label in (("date", "Release date"), ("price", "Price")):
+            value = card.facts().get(field)
+            if value and value != previous.get(field):
+                msg += f"\n{label} update: {previous.get(field) or 'Unknown'} → {value}"
+    return msg + f"\nRegion: {card.region}\nSource: {card.url}"
+
+
+def deliver_sn(state, cards, sent, now, budget, channels):
+    versions = state.get("sn_versions", {})
+    cutoff = (now - timedelta(days=120)).isoformat()
+    versions = {k: v for k, v in versions.items() if v.get("ts", "") >= cutoff}
+    prepared = [(item, card) for card in cards if (item := build_sn_item(card, now))]
+    # Preserve existing priority sorting, but keep each SN variant/region distinct.
+    prepared.sort(key=lambda entry: (priority_rank(entry[0].priority), entry[0].priority_score), reverse=True)
+    delivered = 0
+    # Snapshot legacy and SBD identities before SN writes so multiple regions do not mask each other.
+    previously_seen = set(sent)
+    for item, card in prepared:
+        previous = versions.get(card.key)
+        fp = build_fingerprint(item)
+        kind = change_kind(previous, card, legacy_seen=fp in previously_seen)
+        if kind in (None, "baseline"):
+            versions[card.key] = remember(previous, card, now)
+            continue
+        if delivered >= budget:
+            # Make a re-read due, so new observations deferred by the send cap are retried.
+            if card.url in state["sn_tracked"]:
+                state["sn_tracked"][card.url]["next"] = now.isoformat()
+            continue
+        msg = format_sn_message(item, card, previous)
+        ok = False
+        for send in channels:
+            try:
+                send(msg)
+                ok = True
+            except Exception as exc:
+                print(f"[WARN] SN notification failed: {type(exc).__name__}")
+        if ok:
+            versions[card.key] = remember(previous, card, now)
+            sent[fp] = {"ts": now.isoformat()}
+            delivered += 1
+        elif channels and card.url in state["sn_tracked"]:
+            state["sn_tracked"][card.url]["next"] = (now + timedelta(hours=2)).isoformat()
+    state["sn_versions"] = versions
+    return delivered
+
+
 def run() -> int:
     gh_token = os.getenv("GITHUB_TOKEN", "")
     gh_repo = os.getenv("GITHUB_REPOSITORY", "")
@@ -1013,6 +1118,8 @@ def run() -> int:
 
     # 1) calendars
     for src in CALENDAR_SITES:
+        if is_sn_source(src["url"]):
+            continue
         try:
             html = http_get(src["url"])
             items = parse_calendar_page(html, src["url"], src["name"])
@@ -1022,6 +1129,8 @@ def run() -> int:
 
     # 2) news latest -> articles
     for src in NEWS_SOURCES:
+        if is_sn_source(src["url"]):
+            continue
         try:
             html = http_get(src["url"])
             links = extract_article_links(html, src["url"])[:MAX_ARTICLES_PER_SOURCE]
@@ -1083,6 +1192,18 @@ def run() -> int:
 
         sent[fp] = {"ts": now_taipei_iso()}
         pushed += 1
+
+    channels = []
+    if tg_token and tg_chat:
+        channels.append(lambda msg: send_telegram(tg_token, tg_chat, msg))
+    if wecom_webhook:
+        channels.append(lambda msg: send_wecom(wecom_webhook, msg))
+    if gh_token and gh_repo and issue_number:
+        channels.append(lambda msg: post_github_issue_comment(gh_token, gh_repo, issue_number, msg))
+    now = datetime.now(TZ_TAIPEI)
+    cards = collect_sn(state, now)
+    pushed += deliver_sn(state, cards, sent, now,
+                         MAX_PUSH_ITEMS_PER_RUN - pushed, channels)
 
     state["sent"] = sent
     save_state(state)
