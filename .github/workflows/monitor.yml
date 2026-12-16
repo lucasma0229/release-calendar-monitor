@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   monitor:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -81,9 +82,4 @@ jobs:
           git pull --rebase --autostash
 
           # 5) 推送
-          git push
-            exit 0
-          fi
-
-          # push 失败时自动重试一次（极少数情况下仍可能遇到竞态）
-          git push origin "HEAD:${GITHUB_REF_NAME}" || (sleep 2 && git pull --rebase origin "${GITHUB_REF_NAME}" && git push origin "HEAD:${GITHUB_REF_NAME}")
+          git push origin "HEAD:${GITHUB_REF_NAME}"

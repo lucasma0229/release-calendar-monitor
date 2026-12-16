@@ -31,16 +31,15 @@ MAX_PUSH_ITEMS_PER_RUN = 12  # safety cap: avoid spamming in one run
 # -------------------------
 # Sources to monitor
 # -------------------------
+SBD_HOSTS = {"sneakerbardetroit.com", "www.sneakerbardetroit.com"}
+
 CALENDAR_SITES = [
     {"name": "SBD | Sneaker Release Dates", "url": "https://sneakerbardetroit.com/sneaker-release-dates/"},
     {"name": "SBD | Air Jordan Release Dates", "url": "https://sneakerbardetroit.com/air-jordan-release-dates/"},
-    {"name": "SneakerNews | Release Dates", "url": "https://sneakernews.com/release-dates/"},
-    {"name": "SneakerNews | Air Jordan Release Dates", "url": "https://sneakernews.com/air-jordan-release-dates/"},
 ]
 
 NEWS_SOURCES = [
     {"name": "SBD | Latest", "url": "https://sneakerbardetroit.com/"},
-    {"name": "SneakerNews | Latest", "url": "https://sneakernews.com/"},
 ]
 
 # =========================
@@ -335,10 +334,35 @@ def load_state() -> Dict[str, Any]:
 def save_state(state: Dict[str, Any]) -> None:
     STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
 
+class SourceChallenge(RuntimeError):
+    """An edge challenge was returned instead of article HTML."""
+
+
+def is_sbd_url(url: str) -> bool:
+    try:
+        u = urlparse(url)
+        return u.scheme == "https" and u.netloc.lower() in SBD_HOSTS
+    except ValueError:
+        return False
+
+
 def http_get(url: str) -> str:
-    r = requests.get(url, headers={"User-Agent": UA}, timeout=REQUEST_TIMEOUT)
-    r.raise_for_status()
-    return r.text
+    # Follow only ordinary HTTPS redirects that stay on the configured SBD host.
+    for _ in range(4):
+        if not is_sbd_url(url):
+            raise ValueError(f"outside_sbd_allowlist: {url}")
+        r = requests.get(url, headers={"User-Agent": UA}, timeout=REQUEST_TIMEOUT,
+                         allow_redirects=False)
+        if r.headers.get("CF-Mitigated", "").lower() == "challenge":
+            raise SourceChallenge(f"HTTP {r.status_code} edge challenge")
+        if r.is_redirect:
+            url = urljoin(url, r.headers["Location"])
+            continue
+        r.raise_for_status()
+        if not r.ok or not (200 <= r.status_code < 300) or not r.text.strip():
+            raise ValueError(f"unexpected or empty HTTP response: {r.status_code}")
+        return r.text
+    raise ValueError("too many redirects")
 
 def normalize_title(s: str) -> str:
     s = safe_text(s)
@@ -991,6 +1015,54 @@ def log_env(name: str, value: str) -> None:
 # Main run
 # =========================
 
+def collect_candidates():
+    """Collect SBD using the existing parsers, with per-source outcomes."""
+    collected: List[ShoeItem] = []
+    sources_ok = sources_failed = 0
+    sources = [(src, False) for src in CALENDAR_SITES] + [(src, True) for src in NEWS_SOURCES]
+    print("[INFO] Automatic sources: SBD only; Sneaker News: manual intake.")
+    for index, (src, news) in enumerate(sources):
+        name = src["name"]
+        try:
+            html = http_get(src["url"])
+            if not news:
+                items = parse_calendar_page(html, src["url"], name)
+                status = "ok" if items else "zero"
+                read = failed = 0
+            else:
+                links = [u for u in extract_article_links(html, src["url"]) if is_sbd_url(u)]
+                links = links[:MAX_ARTICLES_PER_SOURCE]
+                items = []
+                read = failed = 0
+                for url in links:
+                    try:
+                        item = parse_article(http_get(url), url, name)
+                        read += 1
+                        if item:
+                            items.append(item)
+                    except SourceChallenge:
+                        raise
+                    except Exception as exc:
+                        failed += 1
+                        print(f"[WARN] {name} article={url} status=failed reason={exc}")
+                if failed and not read:
+                    raise RuntimeError(f"none of {failed} discovered articles could be read")
+                status = "partial" if failed else ("ok" if items else "zero")
+            collected.extend(items)
+            sources_ok += 1
+            print(f"[SOURCE] {name} status={status} candidates={len(items)} articles_read={read} article_failures={failed}")
+        except SourceChallenge as exc:
+            sources_failed += 1
+            print(f"[SOURCE] {name} status=blocked reason={exc}")
+            for remaining, _ in sources[index + 1:]:
+                print(f"[SOURCE] {remaining['name']} status=skipped reason=edge_challenge")
+            return [], sources_ok, sources_failed, True
+        except Exception as exc:
+            sources_failed += 1
+            print(f"[SOURCE] {name} status=failed reason={exc}")
+    return collected, sources_ok, sources_failed, False
+
+
 def run() -> int:
     gh_token = os.getenv("GITHUB_TOKEN", "")
     gh_repo = os.getenv("GITHUB_REPOSITORY", "")
@@ -1009,32 +1081,13 @@ def run() -> int:
     sent = state.get("sent", {})
     sent = prune_sent(sent, keep_days=45)
 
-    collected: List[ShoeItem] = []
-
-    # 1) calendars
-    for src in CALENDAR_SITES:
-        try:
-            html = http_get(src["url"])
-            items = parse_calendar_page(html, src["url"], src["name"])
-            collected.extend(items)
-        except Exception as e:
-            print(f"[WARN] calendar fetch/parse failed: {src['name']} | {e}")
-
-    # 2) news latest -> articles
-    for src in NEWS_SOURCES:
-        try:
-            html = http_get(src["url"])
-            links = extract_article_links(html, src["url"])[:MAX_ARTICLES_PER_SOURCE]
-            for u in links:
-                try:
-                    art_html = http_get(u)
-                    item = parse_article(art_html, u, src["name"])
-                    if item:
-                        collected.append(item)
-                except Exception as e:
-                    print(f"[WARN] article parse failed: {u} | {e}")
-        except Exception as e:
-            print(f"[WARN] news fetch failed: {src['name']} | {e}")
+    collected, sources_ok, sources_failed, challenged = collect_candidates()
+    if challenged or not sources_ok:
+        print("[ERROR] No state changes or notices: automatic source collection blocked or failed.")
+        return 1
+    if not collected:
+        print(f"[INFO] No candidates from {sources_ok} successful source(s); {sources_failed} failed.")
+        return 0
 
     # 3) dedupe within run
     uniq: Dict[str, ShoeItem] = {}
